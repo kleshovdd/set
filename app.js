@@ -131,6 +131,27 @@ function allNames() {
   }));
   return [...m.values()].sort((a, b) => b.score - a.score);
 }
+function bestRecord(w) {
+  let best = null;
+  w.ex.forEach(e => {
+    const ref = refSets(w, e);
+    e.sets.forEach((s, k) => {
+      const r = ref[k];
+      if (!beats(s, r)) return;
+      const a = loadVal(s.w), b = loadVal(r.w);
+      let o;
+      if (a.u && a.u === b.u && a.v > b.v) {
+        const d = Math.round((a.v - b.v) * 10) / 10;
+        o = { score: 100 + d, d, unit: a.u === 'kg' ? 'кг' : plural(d, 'блок', 'блока', 'блоков'), name: e.name };
+      } else {
+        const d = s.r - r.r;
+        o = { score: d, d, unit: plural(d, 'повторение', 'повторения', 'повторений'), name: e.name };
+      }
+      if (!best || o.score > best.score) best = o;
+    });
+  });
+  return best;
+}
 function countWins(w) {
   return w.ex.reduce((n, e) => { const ref = refSets(w, e); return n + e.sets.filter((s, k) => beats(s, ref[k])).length; }, 0);
 }
@@ -193,26 +214,40 @@ const tabs = on => `<header class="top"><nav class="tabs">
 function setDock(html) { dock.innerHTML = html ? `<div class="dock-in">${html}</div>` : ''; }
 
 /* ---------- главная ---------- */
+let goal = +localStorage.getItem('set.goal') || 3;
+function homeHero(list) {
+  const now = new Date();
+  const t = today();
+  const last = list[0];
+  const gap = last ? daysBetween(last.date, t) : null;
+
+  // неделя с понедельника; цель меняется тапом
+  const dow = (now.getDay() + 6) % 7;
+  const mon = new Date(now); mon.setDate(now.getDate() - dow);
+  const M = iso(mon);
+  const week = list.filter(w => w.date >= M && w.date <= t).length;
+  const trainedToday = last && last.date === t;
+  const need = Math.max(0, goal - week);
+  const left = 7 - dow - (trainedToday ? 1 : 0); // дни, когда ещё можно прийти
+
+  // состояние всего экрана: закрыта неделя / сегодня есть / впритык / пауза / обычно
+  let state = '', line;
+  if (!last) line = 'начните первую';
+  else if (need === 0) { state = 'ok'; line = week > goal ? `неделя закрыта · +${week - goal} сверх плана` : 'неделя закрыта'; }
+  else if (gap > 7) { state = 'bad'; line = `пауза ${days(gap)} — пора вернуться`; }
+  else if (trainedToday) { state = 'ok'; line = 'сегодня — есть'; }
+  else if (need >= left) { state = 'bad'; line = left <= 0 ? 'неделя заканчивается' : `осталось ${days(left)}${need === left ? ' — впритык' : ''}`; }
+  else line = `последняя ${ago(last.date)}`;
+
+  return `<section class="hero ${state}">
+    <div class="giant" data-count="${week}">${week}</div>
+    <p class="hero-l"><button class="goal" data-act="goal" aria-label="Изменить цель">из ${goal}</button> на этой неделе</p>
+    <p class="state">${line}</p></section>`;
+}
 function renderHome() {
   const list = sorted();
   const now = new Date();
-  const ym = iso(now).slice(0, 7);
-  const inMonth = list.filter(w => w.date.startsWith(ym)).length;
-  const last = list[0];
-  const gap = last ? daysBetween(last.date, today()) : null;
-
-  // состояние всего экрана цветом: в ритме / обычно / пауза
-  let state = '', line = 'начните первую';
-  if (last) {
-    if (gap <= 3) { state = 'ok'; line = `в ритме · последняя ${ago(last.date)}`; }
-    else if (gap <= 7) line = `последняя ${ago(last.date)}`;
-    else { state = 'bad'; line = `пауза ${days(gap)} — пора вернуться`; }
-  }
-
-  let html = tabs('home') + `<section class="hero ${state}">
-    <div class="giant" data-count="${inMonth}">${inMonth}</div>
-    <p class="hero-l">${plural(inMonth, 'тренировка', 'тренировки', 'тренировок')} в ${MON_P[now.getMonth()]}</p>
-    <p class="state">${line}</p></section>`;
+  let html = tabs('home') + homeHero(list);
 
   let month = '', i = 0;
   for (const w of list) {
@@ -598,18 +633,50 @@ function drawSpark(el) {
       <span class="${atBest ? 'up' : ''}">${atBest ? 'сейчас рекорд' : `рекорд ${num(best)} ${unit}`}</span></p>`;
 }
 
+/* ---------- экран рекорда ---------- */
+const cel = $('#cel');
+function celebrate(w, wins, x, y) {
+  const r = bestRecord(w);
+  if (!r) return;
+  const more = wins > 1 ? `${wins} ${plural(wins, 'рекорд', 'рекорда', 'рекордов')} за тренировку` : 'лучше, чем в прошлый раз';
+  cel.innerHTML = `<p class="cel-k">рекорд</p>
+    <div class="cel-in">
+      <div class="cel-big">+<span data-count="${r.d}">${num(r.d)}</span></div>
+      <p class="cel-u">${esc(r.unit)}</p>
+      <p class="cel-l">${esc(r.name)}</p>
+      <p class="cel-s">${more}</p>
+    </div>
+    <button class="cel-go" data-act="celclose" aria-label="Дальше">→</button>`;
+  cel.style.setProperty('--x', x + 'px'); cel.style.setProperty('--y', y + 'px');
+  cel.hidden = false;
+  cel.classList.remove('off');
+  document.querySelector('meta[name=theme-color]')?.setAttribute('content', '#1f9e41');
+  requestAnimationFrame(() => requestAnimationFrame(() => cel.classList.add('on')));
+  const n = $('[data-count]', cel);
+  if (Number.isInteger(r.d)) setTimeout(() => countUp(n, 1), 250);
+}
+function closeCelebrate() {
+  if (cel.hidden) return;
+  cel.classList.add('off');
+  document.querySelector('meta[name=theme-color]')?.setAttribute('content', '#ffffff');
+  setTimeout(() => { cel.hidden = true; cel.classList.remove('on', 'off'); }, 320);
+  const row = $('.row.flash', app);
+  if (row) { row.classList.remove('flash'); void row.offsetWidth; row.classList.add('flash'); }
+}
+cel.addEventListener('click', closeCelebrate);
+
 /* ================= эффекты ================= */
-function countUp(el) {
+function countUp(el, from = 0) {
   if (!el) return;
   const to = +el.dataset.count;
   if (matchMedia('(prefers-reduced-motion: reduce)').matches || to < 2) return;
   const t0 = performance.now(), dur = 650;
   const step = t => {
     const p = Math.min(1, (t - t0) / dur);
-    el.textContent = Math.round(to * (1 - Math.pow(1 - p, 3)));
+    el.textContent = Math.round(from + (to - from) * (1 - Math.pow(1 - p, 3)));
     if (p < 1) requestAnimationFrame(step);
   };
-  el.textContent = '0';
+  el.textContent = from;
   requestAnimationFrame(step);
 }
 
@@ -648,10 +715,21 @@ document.addEventListener('click', ev => {
         b.classList.add('done');
         b.innerHTML = ICON.check + (wins ? `Сохранено · ${wins} ${plural(wins, 'рекорд', 'рекорда', 'рекордов')}` : 'Сохранено');
         flashId = w.id;
-        setTimeout(() => go('#/', 'v-l'), wins ? 900 : 560);
+        if (wins) {
+          const r = b.getBoundingClientRect();
+          setTimeout(() => { celebrate(w, wins, r.left + r.width / 2, r.top + r.height / 2); go('#/', 'v-f'); }, 450);
+        } else setTimeout(() => go('#/', 'v-l'), 560);
       } else go('#/', 'v-l');
       break;
     }
+    case 'goal': {
+      goal = goal >= 6 ? 1 : goal + 1;
+      localStorage.setItem('set.goal', goal);
+      const h = $('.hero', app);
+      if (h) { h.outerHTML = homeHero(sorted()); $('.goal', app)?.classList.add('bump'); }
+      break;
+    }
+    case 'celclose': closeCelebrate(); break;
     case 'date': try { b.showPicker(); } catch (e) {} break;
     case 'set': openPad(i, +b.dataset.s); break;
     case 'ghost': addGhost(i); break;
@@ -753,7 +831,7 @@ document.addEventListener('input', ev => {
   if (t.id === 'padn' && sheetCtx) syncPad(parseInt(t.value, 10) || 0);
 });
 document.addEventListener('keydown', ev => {
-  if (ev.key === 'Escape') return closeSheet();
+  if (ev.key === 'Escape') { closeCelebrate(); return closeSheet(); }
   if (ev.key !== 'Enter') return;
   const t = ev.target;
   if (t.id === 'exq') { ev.preventDefault(); const first = $('#sugg .chip', app); const v = t.value.trim(); if (v) addExercise(first && first.dataset.name.toLowerCase().includes(v.toLowerCase()) ? first.dataset.name : v); }
