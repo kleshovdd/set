@@ -23,10 +23,24 @@ function parseSets(str) {
   return sets;
 }
 
+/* вес хранится коротко: «40кг», «22.5кг», «5бл», «5бл+1» */
+function normLoad(v) {
+  v = String(v || '').trim().toLowerCase().replace(',', '.');
+  if (!v) return '';
+  if (/^\d+(\.\d+)?$/.test(v)) return v + 'кг';
+  return v
+    .replace(/\s*(кг|kg)(?![а-яёa-z])/, 'кг')
+    .replace(/(\d+)\s*(блок|блин|бл)[а-яё]*/, '$1бл')
+    .replace(/\s*\+\s*/g, '+')
+    .replace(/\s+/g, ' ').trim();
+}
+
 let db;
 try { db = JSON.parse(localStorage.getItem(KEY)); } catch (e) {}
 if (!db || !Array.isArray(db.workouts)) db = { v: 1, workouts: fromSeed() };
 db.workouts = db.workouts.filter(w => w.ex.length);
+// починка записей, испорченных старой версией («20 кг» → «20кг»)
+db.workouts.forEach(w => w.ex.forEach(e => e.sets.forEach(s => { s.w = normLoad(s.w); })));
 save();
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 
@@ -47,14 +61,15 @@ const iso = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')
 const today = () => iso(new Date());
 const daysBetween = (a, b) => Math.round((pd(b) - pd(a)) / 864e5);
 const plural = (n, a, b, c) => { n = Math.abs(n) % 100; const k = n % 10; return n > 10 && n < 20 ? c : k === 1 ? a : k > 1 && k < 5 ? b : c; };
-const num = n => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ' ').replace('.', ',');
+const num = n => String(n).replace('.', ',').replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+const days = n => `${n} ${plural(n, 'день', 'дня', 'дней')}`;
 
 function ago(date) {
   const d = daysBetween(date, today());
   if (d <= 0) return 'сегодня';
   if (d === 1) return 'вчера';
-  if (d < 7) return `${d} ${plural(d, 'день', 'дня', 'дней')} назад`;
+  if (d < 7) return `${days(d)} назад`;
   if (d < 35) { const w = Math.round(d / 7); return `${w} ${plural(w, 'неделю', 'недели', 'недель')} назад`; }
   const m = Math.round(d / 30); return `${m} ${plural(m, 'месяц', 'месяца', 'месяцев')} назад`;
 }
@@ -66,13 +81,6 @@ function fullDate(s) {
   return `${d.getDate()} ${MON_G[d.getMonth()]}${yr}`;
 }
 
-/* вес: «40кг», «5бл», «5бл+1» */
-function normLoad(v) {
-  v = String(v || '').trim().toLowerCase().replace(',', '.');
-  if (!v) return '';
-  if (/^\d+(\.\d+)?$/.test(v)) return v + 'кг';
-  return v.replace(/\s*(кг|kg)\b/, 'кг').replace(/(\d+)\s*(блок\S*|блин\S*|бл\S*)/, '$1бл').replace(/\s*\+\s*/g, '+').replace(/\s+/g, ' ');
-}
 function fmtLoad(w) {
   if (!w) return '';
   return w.replace('.', ',')
@@ -80,16 +88,25 @@ function fmtLoad(w) {
     .replace(/^(\d+)бл/, (m, n) => `${n} ${plural(+n, 'блок', 'блока', 'блоков')}`)
     .replace(/\+/g, ' +');
 }
-const shortLoad = w => (w || '').replace('.', ',');
-const kg = w => { const m = (w || '').match(/^(\d+(?:\.\d+)?)кг/); return m ? +m[1] : null; };
-
-function fmtSets(sets) {
-  const groups = [];
-  for (const s of sets) {
-    const g = groups[groups.length - 1];
-    if (g && g.w === s.w) g.r.push(s.r); else groups.push({ w: s.w, r: [s.r] });
-  }
-  return groups.map(g => (g.w ? fmtLoad(g.w) + ' — ' : '') + g.r.join(', ')).join(' · ');
+function loadVal(w) {
+  let m = (w || '').match(/^(\d+(?:\.\d+)?)кг/);
+  if (m) return { u: 'kg', v: +m[1] };
+  m = (w || '').match(/^(\d+)бл(?:\+(\d+))?/);
+  if (m) return { u: 'bl', v: +m[1] + (m[2] ? +m[2] * 0.5 : 0) };
+  return { u: '', v: 0 };
+}
+const kg = w => { const l = loadVal(w); return l.u === 'kg' ? l.v : null; };
+/* подход лучше прошлого: тяжелее при той же единице веса или больше повторений */
+function beats(s, ref) {
+  if (!ref) return false;
+  const a = loadVal(s.w), b = loadVal(ref.w);
+  if (a.u === b.u && a.v !== b.v) return a.v > b.v;
+  return s.r > ref.r;
+}
+function loadsLabel(sets) {
+  const ls = [];
+  sets.forEach(s => { if (s.w && ls[ls.length - 1] !== s.w) ls.push(s.w); });
+  return ls.map(fmtLoad).join(' → ');
 }
 
 /* последнее выполнение упражнения до даты */
@@ -101,6 +118,9 @@ function lastTime(name, beforeDate, exceptId) {
   }
   return null;
 }
+const refSets = (w, e) => lastTime(e.name, w.date, w.id)?.e.sets || [];
+const isLive = w => w.date === today();
+
 function allNames() {
   const m = new Map();
   sorted().forEach((w, i) => w.ex.forEach(e => {
@@ -110,6 +130,9 @@ function allNames() {
     m.set(k, o);
   }));
   return [...m.values()].sort((a, b) => b.score - a.score);
+}
+function countWins(w) {
+  return w.ex.reduce((n, e) => { const ref = refSets(w, e); return n + e.sets.filter((s, k) => beats(s, ref[k])).length; }, 0);
 }
 
 /* ================= рендер и роутинг ================= */
@@ -176,12 +199,20 @@ function renderHome() {
   const ym = iso(now).slice(0, 7);
   const inMonth = list.filter(w => w.date.startsWith(ym)).length;
   const last = list[0];
-  const fresh = last && daysBetween(last.date, today()) <= 3;
+  const gap = last ? daysBetween(last.date, today()) : null;
 
-  let html = tabs('home') + `<section class="hero">
-    <div class="giant ${fresh ? 'ok' : ''}" data-count="${inMonth}">${inMonth}</div>
+  // состояние всего экрана цветом: в ритме / обычно / пауза
+  let state = '', line = 'начните первую';
+  if (last) {
+    if (gap <= 3) { state = 'ok'; line = `в ритме · последняя ${ago(last.date)}`; }
+    else if (gap <= 7) line = `последняя ${ago(last.date)}`;
+    else { state = 'bad'; line = `пауза ${days(gap)} — пора вернуться`; }
+  }
+
+  let html = tabs('home') + `<section class="hero ${state}">
+    <div class="giant" data-count="${inMonth}">${inMonth}</div>
     <p class="hero-l">${plural(inMonth, 'тренировка', 'тренировки', 'тренировок')} в ${MON_P[now.getMonth()]}</p>
-    <p class="muted">${last ? 'последняя ' + ago(last.date) : 'начните первую'}</p></section>`;
+    <p class="state">${line}</p></section>`;
 
   let month = '', i = 0;
   for (const w of list) {
@@ -192,11 +223,11 @@ function renderHome() {
       const yr = d.getFullYear() !== now.getFullYear() ? ' ' + d.getFullYear() : '';
       html += `<h3 class="month st" style="--i:${Math.min(i, 14)}">${MON[d.getMonth()]}${yr}</h3>`;
     }
-    const sets = w.ex.reduce((s, e) => s + e.sets.length, 0);
+    const names = w.ex.slice(0, 3).map(e => esc(e.name)).join(', ');
+    const more = w.ex.length > 3 ? ` <span class="more-n">+${w.ex.length - 3}</span>` : '';
     html += `<a class="row st ${flashId === w.id ? 'flash' : ''}" style="--i:${Math.min(++i, 14)}" href="#/w/${w.id}">
       <div class="row-d"><b>${d.getDate()}</b><span>${WD_S[d.getDay()]}</span></div>
-      <div><div class="row-t">${w.ex.map(e => esc(e.name)).join(', ')}</div>
-      <div class="muted">${sets} ${plural(sets, 'подход', 'подхода', 'подходов')}</div></div></a>`;
+      <div class="row-t">${names}${more}</div></a>`;
   }
   if (!list.length) html += `<p class="empty">Здесь появится история</p>`;
   app.innerHTML = html;
@@ -208,62 +239,70 @@ function renderHome() {
 }
 
 /* ---------- тренировка ---------- */
+function headLine(w) {
+  const n = w.ex.length;
+  return WD[pd(w.date).getDay()] + (n ? ` · ${n} ${plural(n, 'упражнение', 'упражнения', 'упражнений')}` : '');
+}
 function renderWorkout(id) {
   const w = byId(id);
-  const d = pd(w.date);
-  const nEx = w.ex.length;
   let html = `<header class="top">
-    <button class="icon-btn back" data-act="back" aria-label="Назад">${ICON.back}<span>назад</span></button>
+    <button class="icon-btn back" data-act="back" aria-label="Назад">${ICON.back}</button>
     <button class="icon-btn" data-act="wmenu" aria-label="Ещё">${ICON.dots}</button></header>
     <section class="w-head">
       <label class="date-big">${fullDate(w.date)}<input type="date" value="${w.date}" data-act="date" max="${today()}"></label>
-      <p class="muted">${WD[d.getDay()]}${nEx ? ` · ${nEx} ${plural(nEx, 'упражнение', 'упражнения', 'упражнений')}` : ''}</p>
+      <p class="muted">${headLine(w)}</p>
     </section><div id="exs">`;
   w.ex.forEach((e, i) => { html += exHtml(w, e, i); });
   html += `</div>`;
 
-  if (!nEx) {
+  if (!w.ex.length) {
     const prev = sorted().find(x => x.id !== w.id && x.date <= w.date);
     if (prev) html += `<button class="repeat st" style="--i:1" data-act="repeat" data-id="${prev.id}">
       <div><b>Как ${fullDate(prev.date).toLowerCase()}</b>
       <span class="muted">${prev.ex.map(e => esc(e.name)).join(', ')}</span></div><span class="arrow">→</span></button>`;
   }
   html += `<section class="add-ex st" style="--i:2">
-    <label class="field"><span>упражнение</span>
-    <input id="exq" placeholder="Добавить упражнение" autocomplete="off" autocapitalize="sentences" enterkeyhint="done"></label>
+    <label class="field"><input id="exq" placeholder="Добавить упражнение" autocomplete="off" autocapitalize="sentences" enterkeyhint="done"></label>
     <div class="chips" id="sugg"></div></section>`;
   app.innerHTML = html;
   renderSugg('');
-  setDock(`<button class="pill" data-act="finish">Готово</button>`);
+  setDock(isLive(w) ? `<button class="pill" data-act="finish">Готово</button>` : '');
 }
 
-function exHtml(w, e, i, popLast) {
-  const lt = lastTime(e.name, w.date, w.id);
-  let tiles = '', pw = null;
-  e.sets.forEach((s, k) => {
-    const showW = s.w && s.w !== pw;
-    pw = s.w;
-    tiles += `<button class="set${popLast && k === e.sets.length - 1 ? ' pop' : ''}" data-act="set" data-e="${i}" data-s="${k}">${s.r}${showW ? `<small>${esc(shortLoad(s.w))}</small>` : ''}</button>`;
-  });
+/* плитки: сделанные подходы → бледные «призраки» прошлого раза → «+» */
+function exHtml(w, e, i, o = {}) {
+  const ref = refSets(w, e);
+  const live = isLive(w);
+  let tiles = e.sets.map((s, k) => {
+    const cls = ['set', beats(s, ref[k]) ? 'win' : '', o.pop === k ? 'pop' : '', o.rec === k ? 'rec' : ''].filter(Boolean).join(' ');
+    return `<button class="${cls}" data-act="set" data-e="${i}" data-s="${k}">${s.r}</button>`;
+  }).join('');
+  const ghosts = live ? ref.slice(e.sets.length) : [];
+  tiles += ghosts.map(g => `<button class="set ghost" data-act="ghost" data-e="${i}" aria-label="Повторить ${g.r}">${g.r}</button>`).join('');
+  if (!ghosts.length) tiles += `<button class="set add" data-act="addset" data-e="${i}" aria-label="Добавить подход">+</button>`;
+  const load = loadsLabel(e.sets.length ? e.sets : live ? ref : []);
   return `<article class="ex st" style="--i:${Math.min(i, 8)}" data-e="${i}">
-    <button class="ex-name" data-act="exmenu" data-e="${i}">${esc(e.name)}</button>
-    <div class="sets">${tiles}<button class="set add" data-act="addset" data-e="${i}" aria-label="Добавить подход">+</button></div>
-    ${lt ? `<p class="hint muted">прошлый раз, ${pd(lt.w.date).getDate()} ${MON_S[pd(lt.w.date).getMonth()]}: ${esc(fmtSets(lt.e.sets))}</p>` : ''}
-  </article>`;
+    <button class="ex-name" data-act="exmenu" data-e="${i}">${esc(e.name)}${load ? `<span> · ${esc(load)}</span>` : ''}</button>
+    <div class="sets">${tiles}</div></article>`;
 }
-function refreshEx(i, popLast) {
+function refreshEx(i, o) {
   const w = byId(route.id);
   const el = $(`.ex[data-e="${i}"]`, app);
   if (!el) return;
   const tmp = document.createElement('div');
-  tmp.innerHTML = exHtml(w, w.ex[i], i, popLast);
+  tmp.innerHTML = exHtml(w, w.ex[i], i, o);
   const n = tmp.firstElementChild; n.classList.remove('st');
   el.replaceWith(n);
 }
+function rerenderExs() {
+  const w = byId(route.id);
+  $('#exs', app).innerHTML = w.ex.map((e, j) => exHtml(w, e, j)).join('');
+  app.querySelectorAll('#exs .st').forEach(x => x.classList.remove('st'));
+  refreshHead();
+}
 function refreshHead() {
-  const w = byId(route.id), n = w.ex.length;
   const p = $('.w-head p', app);
-  if (p) p.textContent = WD[pd(w.date).getDay()] + (n ? ` · ${n} ${plural(n, 'упражнение', 'упражнения', 'упражнений')}` : '');
+  if (p) p.textContent = headLine(byId(route.id));
 }
 
 function renderSugg(q) {
@@ -289,7 +328,7 @@ function addExercise(name) {
   const known = allNames().find(o => o.name.toLowerCase() === name.toLowerCase());
   if (known) name = known.name;
   if (w.ex.some(e => e.name.toLowerCase() === name.toLowerCase())) return toast('Уже есть');
-  if (!w.ex.length) $('.repeat', app)?.remove();
+  $('.repeat', app)?.remove();
   w.ex.push({ name, sets: [], keep: true });
   w.t = Date.now();
   save();
@@ -300,27 +339,29 @@ function addExercise(name) {
   refreshHead();
   const q = $('#exq', app); q.value = ''; q.blur();
   renderSugg('');
-  addSet(i);
+  // есть прошлый раз — подходы уже ждут «призраками»; нет — сразу вводим первый
+  if (!(isLive(w) && refSets(w, w.ex[i]).length)) addSet(i);
 }
 
-function predict(w, i) {
-  const e = w.ex[i];
-  const k = e.sets.length;
-  const lt = lastTime(e.name, w.date, w.id);
-  const prev = e.sets[k - 1];
-  const ref = lt && (lt.e.sets[k] || lt.e.sets[lt.e.sets.length - 1]);
-  return {
-    r: ref ? ref.r : prev ? prev.r : 10,
-    w: prev ? prev.w : ref ? ref.w : '',
-  };
-}
-function addSet(i) {
-  const w = byId(route.id);
-  w.ex[i].sets.push(predict(w, i));
+function addGhost(i) {
+  const w = byId(route.id), e = w.ex[i];
+  const k = e.sets.length, ref = refSets(w, e)[k];
+  if (!ref) return addSet(i);
+  const s = { r: ref.r, w: e.sets[k - 1] ? e.sets[k - 1].w : ref.w };
+  e.sets.push(s);
   w.t = Date.now();
   save();
-  refreshEx(i, true);
-  openPad(i, w.ex[i].sets.length - 1, true);
+  refreshEx(i, beats(s, ref) ? { rec: k } : { pop: k });
+}
+function addSet(i) {
+  const w = byId(route.id), e = w.ex[i];
+  const k = e.sets.length, prev = e.sets[k - 1];
+  const ref = refSets(w, e), r0 = ref[k] || ref[ref.length - 1];
+  e.sets.push({ r: prev ? prev.r : r0 ? r0.r : 10, w: prev ? prev.w : r0 ? r0.w : '' });
+  w.t = Date.now();
+  save();
+  refreshEx(i, { pop: k });
+  openPad(i, k, true);
 }
 
 /* ---------- шторка: подход ---------- */
@@ -337,6 +378,7 @@ function closeSheet(instant) {
   if (!sheetCtx) return;
   const ctx = sheetCtx; sheetCtx = null;
   if (ctx.onClose) ctx.onClose();
+  app.querySelectorAll('.set.sel').forEach(x => x.classList.remove('sel'));
   scrim.classList.remove('on'); sheet.classList.remove('on');
   const hide = () => { if (!sheetCtx) { scrim.hidden = true; sheet.hidden = true; } };
   if (instant) hide(); else setTimeout(hide, 380);
@@ -344,22 +386,17 @@ function closeSheet(instant) {
 
 function openPad(i, k, fresh) {
   const w = byId(route.id), e = w.ex[i], s = e.sets[k];
-  $$sel(i, k);
-  const quick = [5, 8, 10, 12, 15, 20];
+  app.querySelectorAll('.set.sel').forEach(x => x.classList.remove('sel'));
+  $(`.set[data-e="${i}"][data-s="${k}"]`, app)?.classList.add('sel');
+  const vals = [s.r - 2, s.r - 1, s.r, s.r + 1, s.r + 2].filter(v => v > 0);
   openSheet(`<h3>${esc(e.name)} <span class="muted">· подход ${k + 1}</span></h3>
-    <div class="stepper"><button class="step" data-pad="-1" aria-label="Меньше">−</button>
     <input class="pad-num" id="padn" inputmode="numeric" pattern="[0-9]*" value="${s.r}" aria-label="Повторения">
-    <button class="step" data-pad="1" aria-label="Больше">+</button></div>
     <p class="muted center">${plural(s.r, 'повторение', 'повторения', 'повторений')}</p>
-    <div class="chips">${quick.map((q, n) => `<button class="chip ${q === s.r ? 'on' : ''}" style="--i:${n}" data-padv="${q}">${q}</button>`).join('')}</div>
-    <label class="field"><span>вес</span><input id="padw" value="${esc(fmtLoad(s.w))}" placeholder="свой вес" autocomplete="off" enterkeyhint="done"></label>
+    <div class="chips">${vals.map((q, n) => `<button class="chip ${q === s.r ? 'on' : ''}" style="--i:${n}" data-padv="${q}">${q}</button>`).join('')}</div>
+    <label class="field"><input id="padw" value="${esc(fmtLoad(s.w))}" placeholder="Вес, например 40 кг" autocomplete="off" enterkeyhint="done"></label>
     <div class="sheet-actions"><button class="link-danger" data-act="delset">${fresh ? 'Отмена' : 'Удалить'}</button>
     <button class="pill" data-act="padok">Готово</button></div>`,
   { type: 'pad', i, k, onClose: () => commitPad(i, k) });
-}
-function $$sel(i, k) {
-  app.querySelectorAll('.set.sel').forEach(x => x.classList.remove('sel'));
-  $(`.set[data-e="${i}"][data-s="${k}"]`, app)?.classList.add('sel');
 }
 function setPadValue(v) {
   if (!sheetCtx || sheetCtx.type !== 'pad') return;
@@ -367,41 +404,45 @@ function setPadValue(v) {
   const inp = $('#padn');
   inp.value = v;
   inp.classList.remove('tick'); void inp.offsetWidth; inp.classList.add('tick');
+  syncPad(v);
+}
+function syncPad(v) {
   $('.center', sheet).textContent = plural(v, 'повторение', 'повторения', 'повторений');
   sheet.querySelectorAll('[data-padv]').forEach(c => c.classList.toggle('on', +c.dataset.padv === v));
-  liveTile(v);
-}
-function liveTile(v) {
   const { i, k } = sheetCtx;
   const t = $(`.set[data-e="${i}"][data-s="${k}"]`, app);
-  if (t && t.firstChild) { t.firstChild.nodeValue = v; t.classList.remove('bump'); void t.offsetWidth; t.classList.add('bump'); }
+  if (t) { t.textContent = v; t.classList.remove('bump'); void t.offsetWidth; t.classList.add('bump'); }
 }
 function commitPad(i, k) {
   const w = byId(route.id);
   if (!w || !w.ex[i] || !w.ex[i].sets[k]) return;
-  const s = w.ex[i].sets[k];
+  const e = w.ex[i], s = e.sets[k];
+  const ref = refSets(w, e)[k];
+  const before = beats(s, ref);
   const r = parseInt($('#padn')?.value, 10);
-  if (!r) { w.ex[i].sets.splice(k, 1); }
+  if (!r) { e.sets.splice(k, 1); }
   else {
     s.r = r;
     const nw = normLoad($('#padw')?.value);
     if (nw !== s.w) {
       const old = s.w;
       // новый вес переносится на следующие подходы с тем же старым весом
-      w.ex[i].sets.forEach((x, j) => { if (j > k && x.w === old) x.w = nw; });
+      e.sets.forEach((x, j) => { if (j > k && x.w === old) x.w = nw; });
       s.w = nw;
     }
   }
   w.t = Date.now();
   save();
-  refreshEx(i);
+  const won = r && !before && beats(s, ref);
+  refreshEx(i, won ? { rec: k } : {});
+  if (won && navigator.vibrate) navigator.vibrate(18);
 }
 
 /* ---------- шторки: меню ---------- */
 function openExMenu(i) {
   const w = byId(route.id), e = w.ex[i];
   openSheet(`<h3>Упражнение</h3>
-    <label class="field"><span>название</span><input id="exname" value="${esc(e.name)}" autocomplete="off" enterkeyhint="done"></label>
+    <label class="field"><input id="exname" value="${esc(e.name)}" placeholder="Название" autocomplete="off" enterkeyhint="done"></label>
     <div class="sheet-actions"><button class="link-danger" data-act="delex">Удалить</button>
     <button class="pill" data-act="sheetok">Готово</button></div>`,
   { type: 'ex', onClose: () => {
@@ -425,38 +466,57 @@ function periodRange(p) {
   const start = new Date(end);
   if (p === '1m') start.setDate(start.getDate() - 29);
   else if (p === '3m') start.setDate(start.getDate() - 90);
-  else if (p === '1y') start.setFullYear(start.getFullYear() - 1), start.setDate(start.getDate() + 1);
+  else if (p === '1y') { start.setFullYear(start.getFullYear() - 1); start.setDate(start.getDate() + 1); }
   else { const first = sorted().at(-1); if (first) return { s: pd(first.date), e: end }; }
   return { s: start, e: end };
 }
 const PERIOD_FOR = { '1m': 'за месяц', '3m': 'за 3 месяца', '1y': 'за год', all: 'за всё время' };
 const PERIOD_PREV = { '1m': 'прошлому месяцу', '3m': 'прошлым 3 месяцам', '1y': 'прошлому году' };
 
+/* ряд «лучший результат за тренировку»: вес, если упражнение с весом, иначе повторения */
+function exSeries(name) {
+  const k = name.toLowerCase();
+  const hist = [...db.workouts].sort((a, b) => a.date.localeCompare(b.date))
+    .map(w => ({ date: w.date, e: w.ex.find(x => x.name.toLowerCase() === k) }))
+    .filter(x => x.e && x.e.sets.length);
+  // единица ряда: кг или блоки тренажёра, если они в большинстве записей; иначе повторения
+  const share = u => hist.filter(h => h.e.sets.some(s => loadVal(s.w).u === u)).length;
+  const u = share('kg') >= Math.max(2, hist.length / 2) ? 'kg' : share('bl') >= Math.max(2, hist.length / 2) ? 'bl' : '';
+  const pts = hist.map(h => ({
+    date: h.date,
+    v: u ? Math.max(0, ...h.e.sets.map(s => { const l = loadVal(s.w); return l.u === u ? l.v : 0; })) : Math.max(...h.e.sets.map(s => s.r)),
+  })).filter(p => p.v > 0);
+  // разовые «100 за день» не должны ломать масштаб
+  const med = [...pts].sort((m, n) => m.v - n.v)[pts.length >> 1]?.v || 0;
+  if (pts.length > 4) for (let j = pts.length - 1; j >= 0; j--) if (pts[j].v > med * 3) pts.splice(j, 1);
+  return { pts, unit: u === 'kg' ? 'кг' : u === 'bl' ? 'бл.' : 'повт.' };
+}
+
 function renderStats() {
   const { s, e } = periodRange(period);
   const S = iso(s), E = iso(e);
   const ws = db.workouts.filter(w => w.date >= S && w.date <= E);
   const n = ws.length;
-  const days = daysBetween(S, E) + 1;
+  const span = daysBetween(S, E) + 1;
 
   let delta = '';
   if (period !== 'all') {
-    const ps = new Date(s); ps.setDate(ps.getDate() - days);
+    const ps = new Date(s); ps.setDate(ps.getDate() - span);
     const pe = new Date(s); pe.setDate(pe.getDate() - 1);
     const pn = db.workouts.filter(w => w.date >= iso(ps) && w.date <= iso(pe)).length;
     const d = n - pn;
-    delta = d === 0 ? `<span class="delta">столько же, как раньше</span>`
-      : `<span class="delta ${d > 0 ? 'up' : 'down'}">${d > 0 ? '+' : '−'}${Math.abs(d)} к ${PERIOD_PREV[period]}</span>`;
+    delta = d === 0 ? `<p class="state">столько же, как раньше</p>`
+      : `<p class="state ${d > 0 ? 'up' : 'down'}">${d > 0 ? '+' : '−'}${Math.abs(d)} к ${PERIOD_PREV[period]}</p>`;
   }
 
   // столбики: недели для коротких периодов, месяцы для длинных
   const buckets = [];
-  const monthly = days > 120;
+  const monthly = span > 120;
   if (monthly) {
     const c = new Date(s.getFullYear(), s.getMonth(), 1);
     while (c <= e) {
       const k = iso(c).slice(0, 7);
-      buckets.push({ n: ws.filter(w => w.date.startsWith(k)).length, label: MON_S[c.getMonth()], now: k === E.slice(0, 7), first: c.getMonth() === 0 ? c.getFullYear() : null });
+      buckets.push({ n: ws.filter(w => w.date.startsWith(k)).length, label: MON_S[c.getMonth()], now: k === E.slice(0, 7) });
       c.setMonth(c.getMonth() + 1);
     }
   } else {
@@ -472,13 +532,10 @@ function renderStats() {
     const h = b.n ? Math.max(6, (b.n / max) * 100) : 0;
     return `<div class="bar${b.n ? '' : ' zero'}${b.now ? ' now' : ''}" style="--i:${i};--h:${h}%" title="${b.label}: ${b.n}"><span>${b.n}</span><i style="height:${h}%"></i></div>`;
   }).join('');
-  const axisL = monthly ? `${MON_S[s.getMonth()]} ${s.getFullYear()}` : (buckets[0]?.label || ''), axisR = monthly ? MON_S[e.getMonth()] : 'эта неделя';
+  const axisL = monthly ? `${MON_S[s.getMonth()]} ${s.getFullYear()}` : (buckets[0]?.label || '');
+  const axisR = monthly ? MON_S[e.getMonth()] : 'эта неделя';
 
-  const perWeek = n / (days / 7);
-  const setsN = ws.reduce((a, w) => a + w.ex.reduce((b, x) => b + x.sets.length, 0), 0);
-  const repsN = ws.reduce((a, w) => a + w.ex.reduce((b, x) => b + x.sets.reduce((c, y) => c + y.r, 0), 0), 0);
-
-  // упражнения за период
+  // упражнения за период: последний результат и сдвиг к началу периода
   const exm = new Map();
   ws.forEach(w => w.ex.forEach(x => {
     if (!x.sets.length) return;
@@ -486,60 +543,45 @@ function renderStats() {
     const o = exm.get(k) || { name: x.name, n: 0 };
     o.n++; exm.set(k, o);
   }));
-  const exl = [...exm.values()].sort((a, b) => b.n - a.n);
+  const exl = [...exm.values()].sort((a, b) => b.n - a.n).map(o => {
+    const { pts, unit } = exSeries(o.name);
+    const last = pts[pts.length - 1];
+    let base = null;
+    for (const p of pts) { if (p.date < S) base = p; }
+    if (!base) base = pts.find(p => p.date >= S);
+    return { ...o, last, unit, d: last && base && base !== last ? last.v - base.v : null };
+  });
   const shown = showAllEx ? exl : exl.slice(0, 5);
 
-  let html = tabs('stats') + `<div class="seg">${PERIODS.map(([k, l]) => `<button class="${k === period ? 'on' : ''}" data-act="period" data-p="${k}">${l}</button>`).join('')}</div>
-    <section class="hero" style="padding-bottom:0">
+  app.innerHTML = tabs('stats') + `<div class="seg">${PERIODS.map(([k, l]) => `<button class="${k === period ? 'on' : ''}" data-act="period" data-p="${k}">${l}</button>`).join('')}</div>
+    <section class="hero">
       <div class="giant" data-count="${n}">${n}</div>
       <p class="hero-l">${plural(n, 'тренировка', 'тренировки', 'тренировок')} ${PERIOD_FOR[period]}</p>
       ${delta}
       <div class="bars">${bars}</div>
       <div class="axis muted"><span>${axisL}</span><span>${axisR}</span></div>
-      <div class="metrics">
-        <div><b>${num(Math.round(perWeek * 10) / 10)}</b><span class="muted">в неделю</span></div>
-        <div><b>${num(setsN)}</b><span class="muted">${plural(setsN, 'подход', 'подхода', 'подходов')}</span></div>
-        <div><b>${num(repsN)}</b><span class="muted">${plural(repsN, 'повторение', 'повторения', 'повторений')}</span></div>
-      </div>
     </section>
     <h2 class="h2">Прогресс</h2>
     <div id="exlist">${shown.map((o, i) => exStatHtml(o, i)).join('') || '<p class="muted">Нет тренировок за этот период</p>'}</div>
     ${exl.length > 5 ? `<button class="more" data-act="moreex">${showAllEx ? 'свернуть' : `ещё ${exl.length - 5}`}</button>` : ''}
     <div class="foot"><button data-act="export">Сохранить копию</button><button data-act="import">Загрузить копию</button></div>`;
-  app.innerHTML = html;
   setDock('');
   countUp($('.giant', app));
   if (openEx) { const el = $(`.exr[data-k="${CSS.escape(openEx)}"]`, app); if (el) drawSpark(el); }
 }
 
-function exHistory(name) {
-  const k = name.toLowerCase();
-  return [...db.workouts].sort((a, b) => a.date.localeCompare(b.date))
-    .map(w => ({ date: w.date, e: w.ex.find(x => x.name.toLowerCase() === k) }))
-    .filter(x => x.e && x.e.sets.length);
-}
 function exStatHtml(o, i) {
   const k = o.name.toLowerCase();
+  const val = o.last ? `${num(o.last.v)} ${o.unit}` : '';
+  const d = o.d ? `<span class="${o.d > 0 ? 'up' : 'down'}">${o.d > 0 ? '+' : '−'}${num(Math.abs(o.d))}</span>` : '';
   return `<div class="exr st ${openEx === k ? 'open' : ''}" style="--i:${i}" data-k="${esc(k)}">
     <button class="exr-h" data-act="exstat" data-k="${esc(k)}"><span>${esc(o.name)}</span>
-    <span class="muted">${o.n} ${plural(o.n, 'раз', 'раза', 'раз')}</span></button>
+    <span class="exr-v">${val}${d}</span></button>
     <div class="exr-b"><div class="spark-box"></div></div></div>`;
 }
 function drawSpark(el) {
-  const k = el.dataset.k;
-  const hist = exHistory(k);
   const box = $('.spark-box', el);
-  if (!hist.length) { box.innerHTML = ''; return; }
-  const kgCount = hist.filter(h => h.e.sets.some(s => kg(s.w) !== null)).length;
-  const byKg = kgCount >= Math.max(2, hist.length / 2);
-  const pts = hist.map(h => ({
-    date: h.date,
-    v: byKg ? Math.max(0, ...h.e.sets.map(s => kg(s.w) || 0)) : Math.max(...h.e.sets.map(s => s.r)),
-  })).filter(p => p.v > 0);
-  // разовые «100 за день» не должны ломать масштаб графика
-  const med = [...pts].sort((m, n) => m.v - n.v)[pts.length >> 1]?.v || 0;
-  if (pts.length > 4) for (let j = pts.length - 1; j >= 0; j--) if (pts[j].v > med * 3) pts.splice(j, 1);
-  const unit = byKg ? 'кг' : 'повт.';
+  const { pts, unit } = exSeries(el.dataset.k);
   if (!pts.length) { box.innerHTML = ''; return; }
   const W = Math.max(200, Math.round(box.parentElement.clientWidth - 32)), H = 110, P = 6;
   const vs = pts.map(p => p.v), lo = Math.min(...vs), hi = Math.max(...vs);
@@ -547,11 +589,13 @@ function drawSpark(el) {
   const y = v => hi === lo ? H / 2 : H - P - ((v - lo) / (hi - lo)) * (H - 2 * P);
   const d = pts.map((p, j) => `${j ? 'L' : 'M'}${x(j).toFixed(1)} ${y(p.v).toFixed(1)}`).join(' ');
   const last = pts[pts.length - 1], best = Math.max(...vs);
+  const first = pd(pts[0].date);
   const dots = pts.map((p, j) => `<circle class="${j === pts.length - 1 ? 'last' : ''}" cx="${x(j).toFixed(1)}" cy="${y(p.v).toFixed(1)}" r="${j === pts.length - 1 ? 5 : 3}" style="animation-delay:${150 + (j / pts.length) * 750}ms"/>`).join('');
+  const atBest = last.v === best && pts.length > 1;
   box.innerHTML = `<svg class="spark" viewBox="0 0 ${W} ${H}" width="100%" height="${H}">
       <path class="line" d="${d}" pathLength="1"/>${dots}</svg>
-    <div class="spark-meta"><b>${num(last.v)} ${unit}</b>
-      <span class="muted">${last.v === best && pts.length > 1 ? 'последний раз — это рекорд' : `последний раз · рекорд ${num(best)}`}</span></div>`;
+    <p class="spark-meta"><span>с ${MON_S[first.getMonth()]} ${first.getFullYear()}</span>
+      <span class="${atBest ? 'up' : ''}">${atBest ? 'сейчас рекорд' : `рекорд ${num(best)} ${unit}`}</span></p>`;
 }
 
 /* ================= эффекты ================= */
@@ -581,12 +625,11 @@ function toast(text, action, fn) {
 
 /* ================= действия ================= */
 document.addEventListener('click', ev => {
-  const b = ev.target.closest('[data-act],[data-pad],[data-padv]');
+  const b = ev.target.closest('[data-act],[data-padv]');
   if (!b) return;
   const act = b.dataset.act;
   const i = +b.dataset.e;
 
-  if (b.dataset.pad) return setPadValue((+$('#padn').value || 0) + +b.dataset.pad);
   if (b.dataset.padv) return setPadValue(+b.dataset.padv);
 
   switch (act) {
@@ -601,14 +644,17 @@ document.addEventListener('click', ev => {
       const w = byId(route.id);
       const hasSets = w && w.ex.some(e => e.sets.length);
       if (act === 'finish' && hasSets) {
-        b.classList.add('done'); b.innerHTML = ICON.check + 'Сохранено';
+        const wins = countWins(w);
+        b.classList.add('done');
+        b.innerHTML = ICON.check + (wins ? `Сохранено · ${wins} ${plural(wins, 'рекорд', 'рекорда', 'рекордов')}` : 'Сохранено');
         flashId = w.id;
-        setTimeout(() => go('#/', 'v-l'), 520);
+        setTimeout(() => go('#/', 'v-l'), wins ? 900 : 560);
       } else go('#/', 'v-l');
       break;
     }
     case 'date': try { b.showPicker(); } catch (e) {} break;
     case 'set': openPad(i, +b.dataset.s); break;
+    case 'ghost': addGhost(i); break;
     case 'addset': addSet(i); break;
     case 'addex': addExercise(b.dataset.name); break;
     case 'repeat': {
@@ -618,7 +664,8 @@ document.addEventListener('click', ev => {
         w.ex.push({ name: e.name, sets: [], keep: true });
         const k = w.ex.length - 1;
         const tmp = document.createElement('div'); tmp.innerHTML = exHtml(w, w.ex[k], k);
-        $('#exs', app).appendChild(tmp.firstElementChild);
+        const el = tmp.firstElementChild; el.style.setProperty('--i', k);
+        $('#exs', app).appendChild(el);
       });
       save(); refreshHead(); renderSugg('');
       break;
@@ -626,13 +673,13 @@ document.addEventListener('click', ev => {
     case 'padok': case 'sheetok': closeSheet(); break;
     case 'delset': {
       const { i: ei, k } = sheetCtx;
-      $('#padn').value = 0;
       const t = $(`.set[data-e="${ei}"][data-s="${k}"]`, app);
+      const cancel = b.textContent.includes('Отмена');
       sheetCtx.onClose = () => {
         const w = byId(route.id), s = w.ex[ei].sets.splice(k, 1)[0];
         save();
         if (t) { t.classList.add('out'); setTimeout(() => refreshEx(ei), 200); } else refreshEx(ei);
-        if (s && !b.textContent.includes('Отмена')) toast('Подход удалён', 'Вернуть', () => { w.ex[ei].sets.splice(k, 0, s); save(); refreshEx(ei); });
+        if (s && !cancel) toast('Подход удалён', 'Вернуть', () => { w.ex[ei].sets.splice(k, 0, s); save(); refreshEx(ei); });
       };
       closeSheet();
       break;
@@ -645,7 +692,7 @@ document.addEventListener('click', ev => {
       const removed = w.ex.splice(i, 1)[0];
       save();
       const el = $(`.ex[data-e="${i}"]`, app);
-      const rerender = () => { $('#exs', app).innerHTML = w.ex.map((e, j) => exHtml(w, e, j)).join(''); app.querySelectorAll('#exs .st').forEach(x => x.classList.remove('st')); refreshHead(); renderSugg(''); };
+      const rerender = () => { rerenderExs(); renderSugg(''); };
       if (el) { el.style.transition = 'opacity .2s, transform .2s'; el.style.opacity = 0; el.style.transform = 'translateX(-20px)'; setTimeout(rerender, 200); } else rerender();
       toast('Упражнение удалено', 'Вернуть', () => { w.ex.splice(i, 0, removed); save(); rerender(); });
       break;
@@ -654,8 +701,7 @@ document.addEventListener('click', ev => {
     case 'delw': {
       const w = byId(route.id);
       closeSheet(true);
-      const idx = db.workouts.indexOf(w);
-      db.workouts.splice(idx, 1); save();
+      db.workouts.splice(db.workouts.indexOf(w), 1); save();
       go('#/', 'v-l');
       toast('Тренировка удалена', 'Вернуть', () => { db.workouts.push(w); save(); flashId = w.id; render(); });
       break;
@@ -704,12 +750,7 @@ sheet.addEventListener('touchend', () => {
 document.addEventListener('input', ev => {
   const t = ev.target;
   if (t.id === 'exq') renderSugg(t.value);
-  if (t.id === 'padn') {
-    const v = parseInt(t.value, 10) || 0;
-    $('.center', sheet).textContent = plural(v, 'повторение', 'повторения', 'повторений');
-    sheet.querySelectorAll('[data-padv]').forEach(c => c.classList.toggle('on', +c.dataset.padv === v));
-    liveTile(v);
-  }
+  if (t.id === 'padn' && sheetCtx) syncPad(parseInt(t.value, 10) || 0);
 });
 document.addEventListener('keydown', ev => {
   if (ev.key === 'Escape') return closeSheet();
@@ -726,9 +767,8 @@ document.addEventListener('change', ev => {
     w.date = t.value > today() ? today() : t.value;
     save();
     $('.date-big', app).firstChild.nodeValue = fullDate(w.date);
-    refreshHead();
-    $('#exs', app).innerHTML = w.ex.map((e, j) => exHtml(w, e, j)).join('');
-    app.querySelectorAll('#exs .st').forEach(x => x.classList.remove('st'));
+    rerenderExs();
+    setDock(isLive(w) ? `<button class="pill" data-act="finish">Готово</button>` : '');
   }
 });
 
@@ -752,6 +792,7 @@ function importData() {
       const data = JSON.parse(await inp.files[0].text());
       if (!Array.isArray(data.workouts)) throw 0;
       if (!confirm(`Заменить текущие данные? В копии ${data.workouts.length} тренировок.`)) return;
+      data.workouts.forEach(w => w.ex.forEach(e => e.sets.forEach(s => { s.w = normLoad(s.w); })));
       db = data; save(); render(); toast('Данные загружены');
     } catch (e) { toast('Не тот файл'); }
   };
